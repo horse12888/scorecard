@@ -25,7 +25,8 @@ export function readConsent(): ReportConsent {
 export function isReportAnalyticsAllowed(isTest: boolean): boolean {
   const url = new URL(window.location.href);
   return url.origin === REPORT_ORIGIN && !isTest && url.searchParams.get('test') !== '1'
-    && !url.searchParams.get('id')?.startsWith('imp_test_');
+    && !url.searchParams.get('id')?.startsWith('imp_test_')
+    && !document.cookie.split(';').some(cookie => cookie.trim() === 'impulse_analytics_excluded=1');
 }
 
 function sanitizedReferrer(value: string): string {

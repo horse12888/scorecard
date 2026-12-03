@@ -28,6 +28,7 @@ function useReport(url = 'https://report.davidedileo.it/?id=test-reference&resul
     document: {
       configurable: true,
       value: {
+        cookie: '',
         referrer: 'https://davidedileo.it/scorecard?q1=2&leadId=fixture-lead#private',
         head: { appendChild: (element: { src?: string }) => scripts.push(element) },
         createElement: () => ({}),
@@ -86,6 +87,16 @@ test('Revocation blocks events immediately, even before storage is updated', () 
   setGoogleAnalyticsDisabled(true);
   assert.equal(trackReportEvent('pdf_download'), false);
   assert.equal(browser.dataLayer.length, count);
+});
+
+test('The exclusion shared with davidedileo.it overrides saved analytics consent', () => {
+  const { values, scripts } = useReport();
+  values.set(CONSENT_KEY, 'yes');
+  document.cookie = 'preference=dark; impulse_analytics_excluded=1; other=1';
+  assert.equal(isReportAnalyticsAllowed(false), false);
+  startGoogleAnalytics();
+  assert.equal(trackReportEvent('report_view'), false);
+  assert.equal(scripts.length, 0);
 });
 
 test('Excludes staging and test reports from the production stream', () => {
