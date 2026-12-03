@@ -3,7 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
  
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  CONSENT_KEY,
+  isReportAnalyticsAllowed,
+  readConsent,
+  setGoogleAnalyticsDisabled,
+  startGoogleAnalytics,
+  trackReportEvent,
+  type ReportConsent
+} from './reportAnalytics';
 import { decisions, reportOffer, type ReportArea } from './reportDecision';
 import { generateIMPULSEReport } from './pdf';
 import { QUESTIONS } from './questions';
@@ -161,51 +170,12 @@ function getBindingKey(result: any): string {
 /* [LEAD v2.8] link Kit con leadId e vincolo (li usa il blocco /kit) */
 function buildKitUrl(result: any, medium: string) {
   const params = new URLSearchParams();
-  params.set('utm_source', 'report');
-  params.set('utm_medium', medium);
-  params.set('utm_campaign', 'kit_report');
+  params.set('placement', 'report_' + medium);
   if (result?.leadId) params.set('lead', String(result.leadId));
   const v = getBindingKey(result);
   if (v) params.set('v', v);
   if (result?.metadata?.isTest) params.set('test', '1');
   return `https://davidedileo.it/kit?${params.toString()}`;
-}
-
-/* [CONSENSO + GA v2.8] GA4 solo dopo consenso esplicito.
-   La scelta (si'/no) resta in localStorage: nessun dato personale. */
-const GA4_ID = 'G-8F2VD8X89M';
-const CONSENT_KEY = 'impulse_analytics_consent';
-
-function readConsent(): 'yes' | 'no' | null {
-  try {
-    const v = localStorage.getItem(CONSENT_KEY);
-    return v === 'yes' || v === 'no' ? v : null;
-  } catch (e) {
-    return null;
-  }
-}
-
-function loadGA() {
-  const w = window as any;
-  if (w.__impulseGaLoaded) return;
-  w.__impulseGaLoaded = true;
-  w.dataLayer = w.dataLayer || [];
-  w.gtag = function () { w.dataLayer.push(arguments); };
-  const sc = document.createElement('script');
-  sc.async = true;
-  sc.src = 'https://www.googletagmanager.com/gtag/js?id=' + GA4_ID;
-  document.head.appendChild(sc);
-  w.gtag('js', new Date());
-  w.gtag('config', GA4_ID);
-}
-
-function track(name: string, params: Record<string, any> = {}) {
-  try {
-    const w = window as any;
-    if (readConsent() === 'yes' && typeof w.gtag === 'function') {
-      w.gtag('event', name, params);
-    }
-  } catch (e) {}
 }
 
 /* JSONP: evita problemi di CORS verso script.google.com.
@@ -493,31 +463,49 @@ export default function App() {
   const [result, setResult] = useState<any>(null);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [shareCopied, setShareCopied] = useState(false);
-  const [consent, setConsent] = useState<'yes' | 'no' | null>(() => readConsent());
+  const [consent, setConsent] = useState<ReportConsent>(() => readConsent());
+  const [cookiePreferencesOpen, setCookiePreferencesOpen] = useState(false);
+  const [pdfError, setPdfError] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const viewedReport = useRef<unknown>(null);
+  const downloadedReport = useRef<unknown>(null);
+  const canTrack = step === 'summary' && result && consent === 'yes'
+    && isReportAnalyticsAllowed(result.metadata?.isTest === true);
 
-  /* [CONSENSO + GA v2.8] */
-  useEffect(() => {
-    if (consent === 'yes') loadGA();
-  }, [consent]);
-
-  const chooseConsent = (v: 'yes' | 'no') => {
-    try { localStorage.setItem(CONSENT_KEY, v); } catch (e) {}
-    setConsent(v);
-    if (v === 'yes') {
-      loadGA();
-      if (result) {
-        setTimeout(() => track('report_view', { vincolo: getBindingKey(result), is_test: result?.metadata?.isTest ? 'yes' : 'no' }), 300);
-      }
-    }
+  const chooseConsent = (value: Exclude<ReportConsent, null>) => {
+    if (value === 'no') setGoogleAnalyticsDisabled(true);
+    try { localStorage.setItem(CONSENT_KEY, value); } catch {}
+    setConsent(value);
+    setCookiePreferencesOpen(false);
   };
+
+  useEffect(() => {
+    function syncConsent(event: StorageEvent) {
+      if (event.key !== CONSENT_KEY && event.key !== null) return;
+      const savedConsent = readConsent();
+      if (savedConsent !== 'yes') setGoogleAnalyticsDisabled(true);
+      setConsent(savedConsent);
+    }
+    window.addEventListener('storage', syncConsent);
+    return () => window.removeEventListener('storage', syncConsent);
+  }, []);
 
   useEffect(() => {
     if (step === 'summary' && result) {
       document.title = 'Il tuo vincolo: ' + (DIMENSION_LABELS[getBindingKey(result)] || '') + ' | IMPULSE';
-      track('report_view', { vincolo: getBindingKey(result), is_test: result?.metadata?.isTest ? 'yes' : 'no' });
     }
   }, [step, result]);
- 
+
+  useEffect(() => {
+    if (!canTrack) return;
+    startGoogleAnalytics();
+    if (viewedReport.current === result) return;
+    if (trackReportEvent('page_view')) {
+      trackReportEvent('report_view');
+      viewedReport.current = result;
+    }
+  }, [canTrack, result]);
+
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
  
@@ -528,7 +516,7 @@ export default function App() {
         const parsed = decodeResultPayload(encodedResult);
  
         if (!parsed || !isValidParsedResult(parsed)) {
-          console.error('Validation failed', parsed);
+          console.error('Invalid IMPULSE report payload');
           setStep('error');
           return false;
         }
@@ -570,9 +558,8 @@ export default function App() {
            dall'URL condivisibile: privacy by design) */
         (enrichedResult as any).challenge =
           challenge && String(challenge).trim() ? String(challenge).trim().slice(0, 300) : null;
- 
-        console.log('Parsed report leadId:', leadId);
-        console.log('Enriched report result:', enrichedResult);
+
+
  
         (enrichedResult as any).assembled = assembled;
 
@@ -580,7 +567,7 @@ export default function App() {
         setStep('summary');
         return true;
       } catch (e) {
-        console.error('Failed to decode result parameter', e);
+        console.error('Failed to decode IMPULSE report');
         setStep('error');
         return false;
       }
@@ -602,7 +589,7 @@ export default function App() {
         if (encoded) {
           renderFromEncoded(encoded, challenge);
         } else {
-          console.error('Short link: payload non trovato per id', shortId);
+          console.error('IMPULSE report reference not found');
           setStep('error');
         }
       });
@@ -685,13 +672,21 @@ export default function App() {
   };
  
   const handleDownloadPDF = async () => {
-    if (result) {
-      console.log('Report result before PDF:', result);
-      track('pdf_download', { vincolo: getBindingKey(result) });
+    if (!result || pdfBusy) return;
+    setPdfError(false);
+    setPdfBusy(true);
+    try {
       await generateIMPULSEReport(result);
+      if (canTrack && downloadedReport.current !== result && trackReportEvent('pdf_download')) {
+        downloadedReport.current = result;
+      }
+    } catch {
+      setPdfError(true);
+    } finally {
+      setPdfBusy(false);
     }
   };
- 
+
   const runTest = async (
     label: string,
     mockAnswers: Record<string, any>,
@@ -1188,9 +1183,9 @@ export default function App() {
                 <div className="bg-[#13273B] -mx-5 sm:mx-0 px-6 sm:px-8 py-8 mt-2">
                   <h2 className="text-3xl text-[#F5EDD8] mb-3">{offers[primary].name}</h2>
                   <p className="text-lg text-[#F5EDD8] mb-5">{offers[primary].detail}</p>
-                  <a href={offers[primary].href} onClick={() => track('click_' + primary, {from:'report', vincolo:getBindingKey(result)})}
+                  <a href={offers[primary].href} onClick={() => canTrack && trackReportEvent(primary === 'kit' ? 'click_kit' : 'click_review', 'primary')}
                      className="inline-block bg-[#F5EDD8] text-[#13273B] py-3 px-5">{primary === 'kit' ? 'Scopri il Kit' : 'Scopri la Review'}</a>
-                  <p className="mt-4"><a href={offers[alternative].href} onClick={() => track('click_' + alternative, {from:'report_cta', vincolo:getBindingKey(result)})}
+                  <p className="mt-4"><a href={offers[alternative].href} onClick={() => canTrack && trackReportEvent(alternative === 'kit' ? 'click_kit' : 'click_review', 'alternative')}
                      className="text-[#D9BE7E] underline">{offers[alternative].name}</a></p>
                 </div>
               );
@@ -1199,10 +1194,12 @@ export default function App() {
             <button
               type="button"
               onClick={handleDownloadPDF}
+              disabled={pdfBusy}
               className="font-sans w-full border border-[#13273B] text-[#13273B] hover:bg-[#13273B] hover:text-[#F5EDD8] text-xs font-medium tracking-[0.2em] uppercase py-4 px-6 mt-8 mb-4 transition"
             >
-              Scarica il report in PDF
+              {pdfBusy ? 'Sto preparando il PDF' : 'Scarica il report in PDF'}
             </button>
+            {pdfError && <p role="alert">Il PDF non è stato generato. Puoi riprovare.</p>}
 
             {result.leadId ? (
               <div className="font-sans text-center text-[10.5px] tracking-[0.12em] text-[#606B78] mt-2">
@@ -1222,7 +1219,7 @@ export default function App() {
                 onClick={() => {
                   const url = 'https://davidedileo.it/scorecard?utm_source=share&utm_medium=report&utm_campaign=passaparola';
                   const nav: any = navigator;
-                  track('share', { vincolo: getBindingKey(result) });
+                  if (canTrack) trackReportEvent('share');
                   if (nav.share) {
                     nav.share({ title: 'IMPULSE: la diagnosi del tuo business', text: 'Con IMPULSE puoi confrontare sei aree della tua azienda e capire da dove partire.', url }).catch(() => {});
                   } else if (nav.clipboard && nav.clipboard.writeText) {
@@ -1252,8 +1249,16 @@ export default function App() {
         )}
       </div>
 
-      {/* [CONSENSO v2.8] Accetta e Rifiuta con la stessa evidenza */}
-      {step === 'summary' && consent === null ? (
+      {step === 'summary' && consent !== null && !cookiePreferencesOpen && (
+        <button
+          type="button"
+          className="block mx-auto my-4 px-4 py-2 text-sm underline"
+          onClick={() => setCookiePreferencesOpen(true)}
+        >
+          Preferenze cookie
+        </button>
+      )}
+      {step === 'summary' && (consent === null || cookiePreferencesOpen) ? (
         <div className="fixed bottom-0 left-0 right-0 bg-[#F8F5EE] text-[#13273B] p-4 z-50 border-t border-[rgba(19,39,59,0.16)]">
           <div className="max-w-2xl mx-auto flex flex-col sm:flex-row sm:items-center gap-3">
             <p className="text-base text-[#22364A] flex-1 leading-snug">
